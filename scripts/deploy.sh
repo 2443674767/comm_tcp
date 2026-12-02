@@ -8,6 +8,6 @@ docker compose version >/dev/null
 sh scripts/generate-certs.sh "$server_ip"
 if [ "$server_ip" = auto ]; then server_ip=; fi
 # Override a previous deployment's .env IP; blank enables native ICE discovery.
-SERVER_IP="$server_ip" docker compose up -d --build --force-recreate
+SERVER_IP="$server_ip" docker compose up -d --build --force-recreate --wait --wait-timeout 150
 docker compose ps
 echo '请在客户端安装并信任 certs/ca.crt，然后使用上方当前主机的 HTTPS 地址访问。'

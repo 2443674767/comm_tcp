@@ -1,40 +1,66 @@
+name: comm-tcp
 services:
-  chat:
-    build:
-      context: .
-      args:
-        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
-    image: lan-chat:local
+  mongo:
+    image: ${MONGO_IMAGE:-mongo:latest}
     restart: unless-stopped
-    # Ubuntu host networking keeps ICE candidates on the real host's address.
-    network_mode: host
+    ports:
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
     environment:
-      LISTEN_ADDR: ":18086"
-      # Empty: discover addresses on the Ubuntu host, rather than a fixed IP.
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in .env}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?set MONGO_APP_PASSWORD in .env}
+      MONGO_DATABASE: ${MONGO_DATABASE:-comm_tcp}
+    volumes:
+      - mongo-data:/data/db
+      - ./deploy/mongo-init.js:/docker-entrypoint-initdb.d/01-comm-tcp.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping:1}).ok ? 0 : 1)"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+  chat:
+    build: .
+    image: comm-tcp-backend:local
+    restart: unless-stopped
+    network_mode: host
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      DEV_HTTP: "1"
+      LISTEN_ADDR: 127.0.0.1:18084
       VOICE_HOST_IP: ${SERVER_IP:-}
       VOICE_UDP_ADDR: ":18087"
       VOICE_TCP_ADDR: ":18085"
-      DATA_DIR: /data
-      TLS_CERT: /certs/server.crt
-      TLS_KEY: /certs/server.key
-      TLS_CA: /certs/ca.crt
+      MONGO_DATABASE: ${MONGO_DATABASE:-comm_tcp}
+      MONGO_APP_PASSWORD: ${MONGO_APP_PASSWORD:?set MONGO_APP_PASSWORD in .env}
+      MONGO_PORT: ${MONGO_PORT:-27017}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-127.0.0.1:9000}
+      MINIO_BUCKET: ${MINIO_BUCKET:-comm-tcp}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:?set MINIO_ACCESS_KEY in .env}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
+      MINIO_SECURE: ${MINIO_SECURE:-false}
+    read_only: true
+    tmpfs: ["/tmp:mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+  frontend:
+    build: ./frontend
+    image: comm-tcp-frontend:local
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      chat:
+        condition: service_healthy
     volumes:
-      - chat-data:/data
       - ./certs/server.crt:/certs/server.crt:ro
       - ./certs/server.key:/certs/server.key:ro
       - ./certs/ca.crt:/certs/ca.crt:ro
-    read_only: true
-    tmpfs:
-      - /tmp:size=32m,mode=1777
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    stop_grace_period: 10s
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--cacert", "/certs/ca.crt", "https://127.0.0.1:18086/healthz"]
+      interval: 10s
+      timeout: 5s
+      start_period: 5s
+      retries: 6
 volumes:
-  chat-data:
+  mongo-data:

@@ -166,31 +166,32 @@ func TestValidationAndOrigin(t *testing.T) {
 		t.Fatal(resp.StatusCode)
 	}
 }
+func uploadAudio(t *testing.T, ts *httptest.Server, cookie *http.Cookie, content []byte, id string) *http.Response {
+	t.Helper()
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	h := textproto.MIMEHeader{}
+	h.Set("Content-Disposition", `form-data; name="audio"; filename="voice.webm"`)
+	h.Set("Content-Type", "audio/webm")
+	part, _ := w.CreatePart(h)
+	part.Write(content)
+	w.WriteField("client_id", id)
+	w.WriteField("duration", "2.5")
+	w.Close()
+	req, _ := http.NewRequest("POST", ts.URL+"/api/audio", &body)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.AddCookie(cookie)
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
 func TestAudioUploadReadAndInvalidType(t *testing.T) {
 	ts, _ := testServer(t)
 	cookie := login(t, ts, "录音")
-	upload := func(content []byte, id string) *http.Response {
-		var body bytes.Buffer
-		w := multipart.NewWriter(&body)
-		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", `form-data; name="audio"; filename="voice.webm"`)
-		h.Set("Content-Type", "audio/webm")
-		part, _ := w.CreatePart(h)
-		part.Write(content)
-		w.WriteField("client_id", id)
-		w.WriteField("duration", "2.5")
-		w.Close()
-		req, _ := http.NewRequest("POST", ts.URL+"/api/audio", &body)
-		req.Header.Set("Content-Type", w.FormDataContentType())
-		req.AddCookie(cookie)
-		resp, err := ts.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return resp
-	}
 	content := append([]byte{0x1a, 0x45, 0xdf, 0xa3}, []byte("test fixture")...)
-	resp := upload(content, "v1")
+	resp := uploadAudio(t, ts, cookie, content, "v1")
 	var m Message
 	json.NewDecoder(resp.Body).Decode(&m)
 	resp.Body.Close()
@@ -208,7 +209,7 @@ func TestAudioUploadReadAndInvalidType(t *testing.T) {
 	if resp.StatusCode != 401 {
 		t.Fatal("anonymous media access")
 	}
-	resp = upload([]byte("<html>invalid</html>"), "v2")
+	resp = uploadAudio(t, ts, cookie, []byte("<html>invalid</html>"), "v2")
 	resp.Body.Close()
 	if resp.StatusCode != 400 {
 		t.Fatal("invalid media accepted")

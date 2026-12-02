@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
@@ -11,33 +12,68 @@ import (
 )
 
 type Session struct {
-	ID       string `json:"id"`
-	Nickname string `json:"nickname"`
-	Token    string `json:"-"`
+	AccountID string `json:"account_id,omitempty" bson:"account_id,omitempty"`
+	Username  string `json:"username,omitempty" bson:"username,omitempty"`
+	ID        string `json:"id" bson:"id"`
+	Nickname  string `json:"nickname" bson:"nickname"`
+	Token     string `json:"-" bson:"token"`
 }
 
 const PublicChannel = "public"
 
 type Channel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID   string `json:"id" bson:"id"`
+	Name string `json:"name" bson:"name"`
 }
 
 type Message struct {
-	ChannelID string  `json:"channel_id"`
-	ID        int64   `json:"id"`
-	ClientID  string  `json:"client_id"`
-	SessionID string  `json:"session_id"`
-	Nickname  string  `json:"nickname"`
-	Kind      string  `json:"kind"`
-	Text      string  `json:"text,omitempty"`
-	Media     string  `json:"media,omitempty"`
-	MIME      string  `json:"mime,omitempty"`
-	Duration  float64 `json:"duration,omitempty"`
-	CreatedAt string  `json:"created_at"`
+	File      *FileInfo `json:"file,omitempty" bson:"-"`
+	ChannelID string    `json:"channel_id" bson:"channel_id"`
+	ID        int64     `json:"id" bson:"id"`
+	ClientID  string    `json:"client_id" bson:"client_id"`
+	SessionID string    `json:"session_id" bson:"session_id"`
+	Nickname  string    `json:"nickname" bson:"nickname"`
+	Kind      string    `json:"kind" bson:"kind"`
+	Text      string    `json:"text,omitempty" bson:"text,omitempty"`
+	Media     string    `json:"media,omitempty" bson:"media,omitempty"`
+	MIME      string    `json:"mime,omitempty" bson:"mime,omitempty"`
+	Duration  float64   `json:"duration,omitempty" bson:"duration,omitempty"`
+	CreatedAt string    `json:"created_at" bson:"created_at"`
 }
 
-type Store struct{ db *sql.DB }
+// Store holds the persistence implementation used by the HTTP and realtime services.
+type Store struct {
+	metadata
+	db *sql.DB // Legacy SQLite handle, also used by the offline migration fixtures.
+}
+
+type metadata interface {
+	Close() error
+	Ping(context.Context) error
+	CreateSession(string) (Session, error)
+	Session(string) (Session, error)
+	DeleteSession(string) error
+	saveMessage(Message) (Message, bool, error)
+	MediaMessage(string) (Message, error)
+	messages(string, int64, int64, int, bool) ([]Message, error)
+	Channels() ([]Channel, error)
+	HasChannel(string) bool
+	CreateChannel(string) (Channel, error)
+	fileByID(string) (fileRecord, error)
+	fileByToken(string) (fileRecord, error)
+	createFile(fileInput, int, string, Session) (fileRecord, bool, error)
+	ownedFiles(string) ([]FileInfo, error)
+	completeFile(fileRecord) (fileRecord, *Message, error)
+	fileMessage(fileRecord) (*Message, error)
+	advanceFile(string, int64, int64) error
+	markFileStatus(string, string, string) error
+	markFilePurged(string) error
+	cleanupCandidates() ([]string, error)
+}
+
+type sqliteStore struct{ db *sql.DB }
+
+func (s *sqliteStore) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 func randomID() string {
 	var b [24]byte
@@ -75,21 +111,25 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db}, nil
+	if _, err = db.Exec(fileSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{metadata: &sqliteStore{db}, db: db}, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *sqliteStore) Close() error { return s.db.Close() }
 
-func (s *Store) CreateSession(name string) (Session, error) {
+func (s *sqliteStore) CreateSession(name string) (Session, error) {
 	u := Session{ID: randomID(), Token: randomID(), Nickname: name}
 	_, err := s.db.Exec("INSERT INTO sessions(id,token,nickname,expires_at) VALUES(?,?,?,?)", u.ID, u.Token, name, time.Now().Add(30*24*time.Hour).Unix())
 	return u, err
 }
-func (s *Store) Session(token string) (Session, error) {
+func (s *sqliteStore) Session(token string) (Session, error) {
 	var u Session
 	err := s.db.QueryRow("SELECT id,token,nickname FROM sessions WHERE token=? AND expires_at>?", token, time.Now().Unix()).Scan(&u.ID, &u.Token, &u.Nickname)
 	return u, err
 }
-func (s *Store) DeleteSession(id string) error {
+func (s *sqliteStore) DeleteSession(id string) error {
 	_, err := s.db.Exec("DELETE FROM sessions WHERE id=?", id)
 	return err
 }
@@ -107,7 +147,7 @@ func (s *Store) SaveMessage(m Message) (Message, error) {
 	saved, _, err := s.saveMessage(m)
 	return saved, err
 }
-func (s *Store) saveMessage(m Message) (Message, bool, error) {
+func (s *sqliteStore) saveMessage(m Message) (Message, bool, error) {
 	if m.ChannelID == "" {
 		m.ChannelID = PublicChannel
 	}
@@ -122,7 +162,7 @@ func (s *Store) saveMessage(m Message) (Message, bool, error) {
 	inserted, _ := result.RowsAffected()
 	return saved, inserted == 1, err
 }
-func (s *Store) MediaMessage(name string) (Message, error) {
+func (s *sqliteStore) MediaMessage(name string) (Message, error) {
 	return scanMessage(s.db.QueryRow("SELECT "+messageColumns+" FROM messages WHERE kind IN ('audio','photo') AND media=?", name))
 }
 
@@ -137,7 +177,7 @@ func (s *Store) MessagesAfter(after int64, limit int) ([]Message, error) {
 	return s.messages(PublicChannel, 0, after, limit, true)
 }
 
-func (s *Store) messages(channel string, before, after int64, limit int, catchUp bool) ([]Message, error) {
+func (s *sqliteStore) messages(channel string, before, after int64, limit int, catchUp bool) ([]Message, error) {
 	if limit < 1 || limit > 100 {
 		limit = 50
 	}
@@ -175,10 +215,16 @@ func (s *Store) messages(channel string, before, after int64, limit int, catchUp
 			result[i], result[j] = result[j], result[i]
 		}
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return result, s.attachFiles(result)
 }
 
-func (s *Store) Channels() ([]Channel, error) {
+func (s *sqliteStore) Channels() ([]Channel, error) {
 	rows, err := s.db.Query("SELECT id,name FROM channels ORDER BY id='public' DESC, rowid ASC")
 	if err != nil {
 		return nil, err
@@ -194,11 +240,11 @@ func (s *Store) Channels() ([]Channel, error) {
 	}
 	return result, rows.Err()
 }
-func (s *Store) HasChannel(id string) bool {
+func (s *sqliteStore) HasChannel(id string) bool {
 	var found string
 	return s.db.QueryRow("SELECT id FROM channels WHERE id=?", id).Scan(&found) == nil
 }
-func (s *Store) CreateChannel(name string) (Channel, error) {
+func (s *sqliteStore) CreateChannel(name string) (Channel, error) {
 	c := Channel{ID: randomID(), Name: name}
 	_, err := s.db.Exec("INSERT INTO channels(id,name) VALUES(?,?)", c.ID, c.Name)
 	return c, err

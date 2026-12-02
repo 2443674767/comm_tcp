@@ -1,0 +1,15 @@
+# Docker Desktop runs its containers inside a VM. Publish the web and media
+# ports on the Mac; nginx and Go share loopback just as they do on Linux.
+services:
+  chat:
+    network_mode: !reset null
+    ports:
+      - "18086:18086"
+      - "18087:18087/udp"
+      - "18085:18085"
+    environment:
+      MONGO_HOST: mongo
+      MONGO_PORT: "27017"
+      MINIO_ENDPOINT: ${DESKTOP_MINIO_ENDPOINT:-host.docker.internal:9000}
+  frontend:
+    network_mode: service:chat

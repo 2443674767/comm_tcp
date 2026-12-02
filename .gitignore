@@ -8,3 +8,11 @@
 /dist/
 /.env
 .DS_Store
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+/.superpowers/
+/.work/
+/docs/
+/deploy/ubuntu-amd64/*.md

@@ -12,3 +12,7 @@ docs
 tests
 package*.json
 playwright.config.js
+
+frontend
+.work
+.superpowers
