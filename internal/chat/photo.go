@@ -2,14 +2,11 @@ package chat
 
 import (
 	"bytes"
-	"errors"
 	"image"
 	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 )
 
 const MaxPhotoBytes = 10 * 1024 * 1024
@@ -73,34 +70,22 @@ func (s *Server) sendPhoto(w http.ResponseWriter, r *http.Request, u Session) {
 		ext, mt = ".png", "image/png"
 	}
 	name := randomID() + ext
-	path := filepath.Join(s.mediaDir, name)
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			os.Remove(path)
+	// Re-encode directly into the object writer. A highly compressible source
+	// can expand considerably when re-encoded, even under the pixel limit.
+	reader, writer := io.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var err error
+		if format == "png" {
+			err = png.Encode(writer, img)
+		} else {
+			err = jpeg.Encode(writer, img, &jpeg.Options{Quality: 88})
 		}
+		writer.CloseWithError(err)
 	}()
-	// Re-encode the decoded pixels: discard metadata, appended content and filenames.
-	if format == "png" {
-		err = png.Encode(out, img)
-	} else {
-		err = jpeg.Encode(out, img, &jpeg.Options{Quality: 88})
-	}
-	err = errors.Join(err, out.Sync(), out.Close())
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	m, err := s.persistMessage(Message{ChannelID: requestChannel(r), ClientID: clientID, SessionID: u.ID, Nickname: u.Nickname, Kind: "photo", Media: name, MIME: mt})
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	keep = m.Media == name
-	writeJSON(w, 200, m)
+	s.saveMedia(w, r, Message{ChannelID: requestChannel(r), ClientID: clientID, SessionID: u.ID, Nickname: u.Nickname, Kind: "photo", Media: name, MIME: mt}, reader, -1)
+	// Closing the reader releases the encoder if the object write failed early.
+	reader.Close()
+	<-done
 }

@@ -3,6 +3,7 @@ package chat
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -20,6 +21,26 @@ type client struct {
 }
 
 func (c *client) close() { c.once.Do(func() { close(c.done); c.conn.Close() }) }
+
+func (c *client) enqueue(data []byte) {
+	select {
+	case c.send <- data:
+	default:
+		c.close()
+	}
+}
+
+// Only participating accounts receive this signal, on every connected device.
+// Clients fetch the updated data through the authenticated friendship endpoints.
+func (s *Server) socialChanged(accountIDs ...string) {
+	s.hub.mu.Lock()
+	defer s.hub.mu.Unlock()
+	for c := range s.hub.clients {
+		if c.user.AccountID != "" && slices.Contains(accountIDs, c.user.AccountID) {
+			c.enqueue([]byte(`{"type":"social_changed"}`))
+		}
+	}
+}
 
 type hub struct {
 	mu        sync.Mutex
@@ -44,11 +65,7 @@ func (h *hub) broadcastLocked(channel string, event any) {
 		if channel != "" && c.channel != channel {
 			continue
 		}
-		select {
-		case c.send <- data:
-		default:
-			c.close()
-		}
+		c.enqueue(data)
 	}
 }
 func (h *hub) usersLocked(channel string) []Session {
@@ -129,11 +146,7 @@ func (h *hub) sendUser(id string, event any) {
 		if c.user.ID != id {
 			continue
 		}
-		select {
-		case c.send <- data:
-		default:
-			c.close()
-		}
+		c.enqueue(data)
 	}
 }
 func (h *hub) remove(c *client) {

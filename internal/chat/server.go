@@ -2,13 +2,14 @@ package chat
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"io/fs"
 	"log"
 	"math"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,12 +38,14 @@ const maxInviteTargets = 20
 const inviteOfflineGrace = 5 * time.Second
 
 type Server struct {
+	accountGate    *accountGate
+	files          *fileService
 	publishMu      sync.Mutex
 	voicePublishMu sync.Mutex
 	roomsMu        sync.Mutex
 	rooms          map[string]*voice.Room
 	store          *Store
-	mediaDir       string
+	objects        objectStore
 	room           *voice.Room
 	hub            *hub
 	invites        *invite.Manager
@@ -50,7 +53,21 @@ type Server struct {
 }
 
 func NewServer(store *Store, mediaDir string, room *voice.Room, webFS fs.FS) *Server {
-	s := &Server{store: store, mediaDir: mediaDir, room: room, rooms: make(map[string]*voice.Room), hub: newHub(), mux: http.NewServeMux()}
+	mediaDir = filepath.Clean(mediaDir)
+	dir := filepath.Join(mediaDir, "files")
+	if filepath.Base(mediaDir) == "audio" {
+		dir = filepath.Join(filepath.Dir(mediaDir), "files")
+	}
+	files := &fileService{dir: dir, initErr: os.MkdirAll(dir, 0700)}
+	return newServer(store, localObjects{media: mediaDir, dir: dir}, room, webFS, files)
+}
+
+// NewObjectServer exposes the API and media routes for the separate web frontend.
+func NewObjectServer(store *Store, objects *MinIOObjects, room *voice.Room) *Server {
+	return newServer(store, objects, room, nil, &fileService{})
+}
+func newServer(store *Store, objects objectStore, room *voice.Room, webFS fs.FS, files *fileService) *Server {
+	s := &Server{accountGate: newAccountGate(), store: store, objects: objects, files: files, room: room, rooms: make(map[string]*voice.Room), hub: newHub(), mux: http.NewServeMux()}
 	s.invites = invite.New(inviteTTL, func(userID string, event map[string]any) { s.hub.sendUser(userID, event) })
 	if room != nil {
 		s.configureRoom(PublicChannel, room)
@@ -66,14 +83,26 @@ func NewServer(store *Store, mediaDir string, room *voice.Room, webFS fs.FS) *Se
 		})
 	}
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		if err := store.db.PingContext(r.Context()); err != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := store.Ping(ctx); err != nil {
 			fail(w, 503, "数据库不可用")
 			return
+		}
+		if objects, ok := s.objects.(*MinIOObjects); ok {
+			exists, err := objects.client.BucketExists(ctx, objects.bucket)
+			if err != nil || !exists {
+				fail(w, 503, "文件存储不可用")
+				return
+			}
 		}
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 	})
 	s.mux.HandleFunc("POST /api/login", s.login)
-	s.mux.HandleFunc("GET /api/me", s.auth(func(w http.ResponseWriter, r *http.Request, u Session) { writeJSON(w, 200, u) }))
+	s.mux.HandleFunc("POST /api/accounts/register", s.accountAuth(true))
+	s.mux.HandleFunc("POST /api/accounts/login", s.accountAuth(false))
+	s.registerSocial()
+	s.mux.HandleFunc("GET /api/me", s.auth(s.sessionInfo))
 	s.mux.HandleFunc("POST /api/logout", s.auth(s.logout))
 	s.mux.HandleFunc("GET /api/channels", s.auth(s.channels))
 	s.mux.HandleFunc("POST /api/channels", s.auth(s.createChannel))
@@ -96,10 +125,14 @@ func NewServer(store *Store, mediaDir string, room *voice.Room, webFS fs.FS) *Se
 	}))
 	s.mux.HandleFunc("POST /api/voice-invite", s.channelAuth(s.inviteVoice))
 	s.mux.HandleFunc("POST /api/voice-invite/reply", s.channelAuth(s.replyVoiceInvite))
-	s.mux.Handle("/", http.FileServer(http.FS(webFS)))
+	s.registerFiles(webFS)
+	if webFS != nil {
+		s.mux.Handle("/", http.FileServer(http.FS(webFS)))
+	}
 	return s
 }
 func (s *Server) Close() {
+	s.files.close()
 	s.invites.Close()
 	s.hub.close()
 	s.roomsMu.Lock()
@@ -127,6 +160,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mux.ServeHTTP(w, r)
 }
+func requestHTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	return err == nil && net.ParseIP(host).IsLoopback() && r.Header.Get("X-Forwarded-Proto") == "https"
+}
 func sameOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -134,7 +174,7 @@ func sameOrigin(r *http.Request) bool {
 	}
 	u, err := url.Parse(origin)
 	scheme := "http"
-	if r.TLS != nil {
+	if requestHTTPS(r) {
 		scheme = "https"
 	}
 	return err == nil && u.Scheme == scheme && u.Host == r.Host && u.User == nil
@@ -193,27 +233,26 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "昵称需为 1–24 个字符，不能包含控制字符")
 		return
 	}
-	// Reuse a live session to avoid orphaning another tab when login is retried.
-	if c, err := r.Cookie(cookieName); err == nil {
-		if u, err := s.store.Session(c.Value); err == nil {
-			writeJSON(w, 200, u)
-			return
-		}
-	}
-	u, err := s.store.CreateSession(name)
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: u.Token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: 30 * 24 * 60 * 60})
+	s.establishSession(w, r, "", func() (Session, error) { return s.store.CreateSession(name) })
+}
+func (s *Server) sessionInfo(w http.ResponseWriter, r *http.Request, u Session) {
+	// Establish one browser identity before concurrent list/create requests.
+	fileOwner(w, r, u.Token)
 	writeJSON(w, 200, u)
 }
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, u Session) {
-	if err := s.store.DeleteSession(u.ID); err != nil {
+	if err := s.endSession(u.ID); err != nil {
 		s.internalError(w, err)
 		return
 	}
-	s.hub.disconnect(u.ID)
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: requestHTTPS(r), SameSite: http.SameSiteStrictMode, MaxAge: -1})
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+func (s *Server) endSession(id string) error {
+	if err := s.store.DeleteSession(id); err != nil {
+		return err
+	}
+	s.hub.disconnect(id)
 	s.roomsMu.Lock()
 	rooms := make([]*voice.Room, 0, len(s.rooms))
 	for _, room := range s.rooms {
@@ -221,10 +260,9 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request, u Session) {
 	}
 	s.roomsMu.Unlock()
 	for _, room := range rooms {
-		room.Leave(u.ID)
+		room.Leave(id)
 	}
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, MaxAge: -1})
-	writeJSON(w, 200, map[string]bool{"ok": true})
+	return nil
 }
 func (s *Server) internalError(w http.ResponseWriter, err error) {
 	log.Printf("request failed: %v", err)
@@ -336,32 +374,7 @@ func (s *Server) sendAudio(w http.ResponseWriter, r *http.Request, u Session) {
 		return
 	}
 	name := randomID() + ext
-	path := filepath.Join(s.mediaDir, name)
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			os.Remove(path)
-		}
-	}()
-	_, copyErr := io.Copy(out, file)
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if err = errors.Join(copyErr, syncErr, closeErr); err != nil {
-		s.internalError(w, err)
-		return
-	}
-	m, err := s.persistMessage(Message{ChannelID: requestChannel(r), ClientID: clientID, SessionID: u.ID, Nickname: u.Nickname, Kind: "audio", Media: name, MIME: mt, Duration: duration})
-	if err != nil {
-		s.internalError(w, err)
-		return
-	}
-	keep = m.Media == name
-	writeJSON(w, 200, m)
+	s.saveMedia(w, r, Message{ChannelID: requestChannel(r), ClientID: clientID, SessionID: u.ID, Nickname: u.Nickname, Kind: "audio", Media: name, MIME: mt, Duration: duration}, file, header.Size)
 }
 func (s *Server) media(w http.ResponseWriter, r *http.Request, u Session) {
 	name := r.PathValue("name")
@@ -375,7 +388,13 @@ func (s *Server) media(w http.ResponseWriter, r *http.Request, u Session) {
 		return
 	}
 	w.Header().Set("Content-Type", m.MIME)
-	http.ServeFile(w, r, filepath.Join(s.mediaDir, name))
+	fd, modified, err := s.objects.openMedia(r.Context(), name)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	defer fd.Close()
+	http.ServeContent(w, r, name, modified, fd)
 }
 func (s *Server) voiceMembers(channel string) []voice.Member {
 	if room := s.channelRoom(channel); room != nil {

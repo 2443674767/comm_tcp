@@ -1,0 +1,77 @@
+.login-modes {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  margin-bottom: 18px;
+  background: #e4ece6;
+  border-radius: 11px;
+}
+.login-modes button {
+  flex: 1;
+  padding: 10px 5px;
+  border-radius: 8px;
+  color: #496155;
+  background: transparent;
+}
+.login-modes button[aria-pressed="true"] { background: white; color: #155e55; font-weight: 650; }
+.account-form small { display: block; margin-top: 5px; color: #5c7067; font-size: 12px; }
+.account-form label:not(:first-child) { margin-top: 14px; }
+.chat-header > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.chat-header-tools { display: flex; align-items: center; gap: 14px; }
+.friends-entry { white-space: nowrap; }
+.friends-entry span { display: inline-block; min-width: 17px; background: var(--accent); color: white; font-size: 11px; border-radius: 10px; }
+
+.friends-dialog {
+  width: min(490px, calc(100vw - 28px));
+  max-height: min(82dvh, 760px);
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  color: #253c3a;
+  background: white;
+  box-shadow: 0 16px 65px #1d332e2c;
+  overscroll-behavior: contain;
+}
+.friends-dialog[open] { display: flex; flex-direction: column; }
+.friends-dialog::backdrop { background: #16332c85; }
+.social-heading { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.social-heading h2 { font-size: 19px; line-height: 1.35; overflow-wrap: anywhere; }
+.social-heading button, .friends-list button { flex-shrink: 0; }
+.social-back { align-self: flex-start; padding-left: 0; margin: 4px 0; }
+.friends-list { overflow-y: auto; overscroll-behavior: contain; }
+.add-friend { margin: 18px 0; }
+.add-friend label, .direct-compose label { display: block; margin-bottom: 6px; font-size: 13px; font-weight: 600; }
+.add-friend div { display: flex; gap: 8px; }
+.add-friend input, .direct-compose textarea {
+  width: 100%; min-width: 0; border: 1px solid #cddbd3; border-radius: 9px;
+  padding: 10px 12px; font: inherit; color: inherit; background: white;
+}
+.friends-list h3 { font-size: 14px; margin: 18px 0 4px; }
+.friends-list ul { list-style: none; padding: 0; margin: 0; }
+.friends-list li { display: flex; gap: 6px; align-items: center; min-height: 46px; border-bottom: 1px solid var(--line); }
+.friends-list li:has(.delete-note) { flex-wrap: wrap; padding-block: 5px; }
+.delete-note { order: 1; flex-basis: 100%; color: #5c7067; font-size: 12px; }
+.friends-list li strong { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+.friends-list li button { font-size: 13px; padding: 7px 10px; }
+.social-empty, .social-feedback { font-size: 13px; color: #5c7067; margin: 12px 0; }
+.social-feedback { color: #246556; }
+.direct-conversation { display: flex; min-height: 0; flex-direction: column; gap: 12px; }
+.direct-history {
+  min-height: 90px; height: min(40dvh, 350px); overflow-y: auto; overscroll-behavior: contain;
+  padding: 12px; background: #f5f8f5; border: 1px solid var(--line); border-radius: 12px;
+}
+.direct-message { display: grid; justify-items: start; margin-bottom: 12px; }
+.direct-message.own { justify-items: end; }
+.direct-meta { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 3px; color: #5a7068; font-size: 11px; overflow-wrap: anywhere; }
+.direct-message p { max-width: 90%; white-space: pre-wrap; overflow-wrap: anywhere; background: white; border-radius: 8px; padding: 8px 11px; }
+.direct-message.own p { background: #deeee7; }
+.direct-compose { display: grid; }
+.direct-compose textarea { resize: vertical; min-height: 52px; max-height: 18dvh; }
+.direct-compose .primary { justify-self: end; margin-top: 8px; }
+@media (max-width: 640px) {
+  .chat-header-tools { gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 40%; }
+  .friends-entry { font-size: 12px; padding: 8px 11px; min-height: 36px; }
+  .friends-dialog { padding: 16px; max-height: 90dvh; }
+  .friends-dialog button { min-height: 40px; }
+  .add-friend input, .direct-compose textarea { font-size: 16px; }
+}

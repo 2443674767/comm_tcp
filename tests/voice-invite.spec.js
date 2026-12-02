@@ -23,6 +23,9 @@ async function setup(page,{joinFails=false}={}){
  await page.route('**/api/me',route=>route.fulfill({status:401,json:{error:'请先输入昵称登录'}}));
  await page.route('**/api/login',route=>route.fulfill({json:me}));
  await page.route('**/api/channels',route=>route.fulfill({json:[{id:'public',name:'公共频道'},{id:'second',name:'第二频道'}]}));
+ await page.route('**/api/files',route=>route.fulfill({json:{
+  files:[],max_size:4294967296,chunk_size:4194304,default_retention_days:30,max_retention_days:365
+ }}));
  await page.route('**/api/messages*',route=>route.fulfill({json:[]}));
  await page.route(/\/api\/voice/,route=>{
   const url=new URL(route.request().url());

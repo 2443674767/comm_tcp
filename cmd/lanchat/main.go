@@ -4,19 +4,19 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
 	"lanchat/internal/chat"
+	"lanchat/internal/migration"
 	"lanchat/internal/voice"
-	"lanchat/web"
 )
 
 func env(key, fallback string) string {
@@ -26,7 +26,7 @@ func env(key, fallback string) string {
 	return fallback
 }
 func main() {
-	addr := env("LISTEN_ADDR", ":18086")
+	addr := env("LISTEN_ADDR", "127.0.0.1:18084")
 	if len(os.Args) > 1 && os.Args[1] == "healthcheck" {
 		if err := healthcheck(addr); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -34,24 +34,35 @@ func main() {
 		}
 		return
 	}
-	data := env("DATA_DIR", "data")
-	if err := os.MkdirAll(filepath.Join(data, "audio"), 0700); err != nil {
-		log.Fatal(err)
+	if len(os.Args) > 1 && !(len(os.Args) == 3 && os.Args[1] == "migrate") {
+		log.Fatal("用法: lanchat [healthcheck | migrate 旧数据目录]")
 	}
-	store, err := chat.OpenStore(filepath.Join(data, "chat.db"))
+	store, objects, err := openStorage()
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer store.Close()
+	if len(os.Args) == 3 {
+		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer cancel()
+		report, err := migration.Run(ctx, os.Args[2], objects, store)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err = json.NewEncoder(os.Stdout).Encode(report); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	room, err := voice.NewRoom(voice.Config{HostIP: env("VOICE_HOST_IP", ""), UDPAddr: env("VOICE_UDP_ADDR", ":18087"), TCPAddr: env("VOICE_TCP_ADDR", ":18085")})
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer room.Close()
-	app := chat.NewServer(store, filepath.Join(data, "audio"), room, web.Files)
+	app := chat.NewObjectServer(store, objects, room)
 	defer app.Close()
 	server := &http.Server{Addr: addr, Handler: app, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 32 * 1024, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	dev := env("DEV_HTTP", "0") == "1"
+	dev := env("DEV_HTTP", "1") == "1"
 	if dev {
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
@@ -68,7 +79,7 @@ func main() {
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	}()
-	log.Printf("LAN Chat listening on %s (HTTPS=%t), voice UDP=%s TCP=%s, data=%s", addr, !dev, env("VOICE_UDP_ADDR", ":18087"), env("VOICE_TCP_ADDR", ":18085"), data)
+	log.Printf("LAN Chat listening on %s (HTTPS=%t), voice UDP=%s TCP=%s", addr, !dev, env("VOICE_UDP_ADDR", ":18087"), env("VOICE_TCP_ADDR", ":18085"))
 	if dev {
 		err = server.ListenAndServe()
 	} else {
@@ -85,7 +96,7 @@ func healthcheck(addr string) error {
 	}
 	scheme := "https"
 	transport := &http.Transport{}
-	if env("DEV_HTTP", "0") == "1" {
+	if env("DEV_HTTP", "1") == "1" {
 		scheme = "http"
 	} else {
 		cert, err := os.ReadFile(env("TLS_CA", "certs/ca.crt"))

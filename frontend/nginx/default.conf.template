@@ -1,0 +1,54 @@
+map $http_upgrade $chat_connection {
+    default upgrade;
+    ''      close;
+}
+
+# A share URL is a bearer credential. Omit these requests from the access log.
+map $uri $log_chat_request {
+    ~^/(files|api/shares)/ 0;
+    default 1;
+}
+
+# A share token grants access to its file. Keep it out of request logs.
+map $uri $chat_log_path {
+    ~^/files/       /files/[redacted];
+    ~^/api/shares/  /api/shares/[redacted];
+    default         $uri;
+}
+log_format chat '$remote_addr [$time_local] "$request_method $chat_log_path $server_protocol" $status $body_bytes_sent';
+
+server {
+    listen 18086 ssl;
+    server_name _;
+    access_log /var/log/nginx/access.log chat;
+    access_log /var/log/nginx/access.log combined if=$log_chat_request;
+    ssl_certificate /certs/server.crt;
+    ssl_certificate_key /certs/server.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+    add_header X-Frame-Options DENY always;
+    add_header Permissions-Policy "microphone=(self), camera=(self)" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" always;
+    expires -1;
+
+    location ~ ^/(?:api/|media/|ws$|healthz$) {
+        client_max_body_size 12m;
+        proxy_pass ${BACKEND_URL};
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Connection $chat_connection;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 1h;
+    }
+    location /assets/ { expires 1y; try_files $uri =404; }
+    location /files/ { try_files /index.html =404; }
+    location / { try_files $uri $uri/ =404; }
+}
